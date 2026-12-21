@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+data/
+runs/
+wandb/
+*.pt
+*.onnx
+*.mp4
+*.bag
+.DS_Store

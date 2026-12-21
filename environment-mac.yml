@@ -1,0 +1,7 @@
+name: drone
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pybullet
+prefix: /opt/homebrew/Caskroom/miniforge/base/envs/drone

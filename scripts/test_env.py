@@ -42,7 +42,7 @@ def main():
         result, total_reward = "running", 0.0
 
         for _ in range(args.steps):
-            obs, r, term, trunc, info = env.step([1.0, 0.0, 0.0, -0.2])  # forward, ~40% speed
+            obs, r, term, trunc, info = env.step([1.0, 0.0, 0.0, -0.2, 0.0])  # forward, ~40% speed
             total_reward += r
             if term or trunc:
                 result = info.get("result", "ended")
@@ -72,7 +72,7 @@ def main():
     # one deliberate crash test: fly straight at full speed until something happens
     obs, _ = env.reset(seed=123)
     for t in range(env.max_steps):
-        obs, r, term, trunc, info = env.step([1.0, 0.0, 0.0, 1.0])
+        obs, r, term, trunc, info = env.step([1.0, 0.0, 0.0, 1.0, 0.0])
         if term or trunc:
             print(f"\ncrash test: ended after {t+1} steps with result = {info.get('result')}")
             break

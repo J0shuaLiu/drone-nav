@@ -4,7 +4,7 @@ import pybullet as p
 import pytest
 
 from envs.obstacle_room import ObstacleRoomEnv
-from experts.astar import AStarExpert
+from experts.astar import AStarExpert, NoRoute
 from policies.student import Student
 from training.dagger import dagger
 from training.recorder import load_flights, record_room
@@ -15,6 +15,9 @@ FULL_SPEED_AHEAD = np.array([1, 0, 0, 1, 0], np.float32)
 
 class Reckless:
     """A student that never steers, so it always ends up somewhere the expert wouldn't."""
+    def reset(self):
+        pass
+
     def act(self, obs):
         return FULL_SPEED_AHEAD
 
@@ -96,9 +99,31 @@ def test_every_round_adds_new_rooms_and_saves_a_new_student(env, tmp_path):
     for room in (ROOM, ROOM + 1):
         record_room(env, AStarExpert(env), room, tmp_path / "expert")
     Student().save(tmp_path / "first.pt")
-    dagger(tmp_path / "first.pt", tmp_path / "expert", tmp_path / "data", tmp_path / "runs",
+    dagger(tmp_path / "first.pt", [tmp_path / "expert"], tmp_path / "data", tmp_path / "runs",
            rounds=2, rooms=2, first_room=1300, workers=2, epochs=1, device="cpu")
     assert set(load_flights(tmp_path / "data" / "round_1")["room"]) == {1300, 1301}
     assert set(load_flights(tmp_path / "data" / "round_2")["room"]) == {1302, 1303}
     for n in (1, 2):
         Student.load(tmp_path / "runs" / f"round_{n}.pt")
+
+
+def test_expert_finds_the_way_out_of_a_very_tight_gap(env):
+    """A student can squeeze through gaps the expert would never pick, then need directions back out."""
+    env.reset(seed=ROOM)
+    expert = AStarExpert(env)
+    expert.reset()
+    expert.circles = []                                   # a wall across the room with a 22 cm gap
+    expert.boxes = expert.boxes[:4] + [(np.array([0, side * 1.61]), np.array([0.2, 1.5])) for side in (-1, 1)]
+    route = expert._plan(np.array([-3.0, 0.0]), np.array([3.0, 0.0]))
+    assert expert.distance_to_obstacles(route).min() > 0.08
+
+
+def test_a_flight_is_kept_up_to_the_point_where_the_expert_has_no_answer(env, tmp_path):
+    class LostExpert(AStarExpert):
+        def act(self, pos, goal):
+            if self.env.t == 20:
+                raise NoRoute("walled in")
+            return super().act(pos, goal)
+
+    assert record_room(env, LostExpert(env), ROOM, tmp_path, student=Reckless()) == "no route"
+    assert len(load_flights(tmp_path)["action"]) == 20

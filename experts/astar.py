@@ -13,6 +13,10 @@ import heapq
 import numpy as np
 import pybullet as p
 
+class NoRoute(RuntimeError):
+    pass
+
+
 NEIGHBORS = [(i, j) for i in (-1, 0, 1) for j in (-1, 0, 1) if (i, j) != (0, 0)]
 
 
@@ -116,12 +120,16 @@ class AStarExpert:
         return nearest
 
     def _plan(self, start, goal):
-        """Keep the full clearance if any route allows it, otherwise accept a tighter squeeze."""
-        for clearance in (self.clearance, 0.8 * self.clearance, 0.6 * self.clearance):
+        """Keep the full clearance if any route allows it, otherwise accept a tighter squeeze.
+
+        The last two are only for rescuing a student. The drone itself reaches about 6 cm from its center.
+        """
+        for share in (1.0, 0.8, 0.6, 0.4, 0.3):
+            clearance = share * self.clearance
             route = self._plan_with(clearance, start, goal)
             if route is not None:
                 return route
-        raise RuntimeError(f"no route to the goal, even with {clearance:.2f} m of clearance")
+        raise NoRoute(f"no route to the goal, even with {clearance:.2f} m of clearance")
 
     def _plan_with(self, clearance, start, goal):
         corner = -np.array([self.env.room_w, self.env.room_h]) / 2

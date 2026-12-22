@@ -2,6 +2,8 @@
 
 The picture goes through convolution layers, which look for shapes such as pillar edges and gaps.
 The result is joined with the drone's motion and the goal direction, and a few more layers decide.
+
+Student judges every moment on its own. MemoryStudent also remembers the flight so far.
 """
 import numpy as np
 import torch
@@ -29,19 +31,64 @@ class Student(nn.Module):
         seen = self.eyes(depth[:, None])
         return self.brain(torch.cat([seen, state / self.state_scale, goal / self.goal_scale], dim=1))
 
+    def reset(self):
+        """Call at the start of every flight. There's nothing to forget here, but MemoryStudent needs it."""
+
+    def _batch_of_one(self, obs):
+        device = self.goal_scale.device
+        return [torch.as_tensor(np.asarray(obs[key], np.float32), device=device)[None]
+                for key in ("depth", "state", "goal")]
+
     @torch.no_grad()
     def act(self, obs):
         """One observation from the environment in, one action out."""
-        device = self.goal_scale.device
-        batch = [torch.as_tensor(np.asarray(obs[key], np.float32), device=device)[None]
-                 for key in ("depth", "state", "goal")]
-        return self(*batch)[0].clamp(-1, 1).cpu().numpy()
+        return self(*self._batch_of_one(obs))[0].clamp(-1, 1).cpu().numpy()
 
     def save(self, path):
         torch.save(self.state_dict(), path)
 
-    @classmethod
-    def load(cls, path):
-        student = cls()
-        student.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
+    @staticmethod
+    def load(path):
+        """Works for both kinds of student."""
+        weights = torch.load(path, map_location="cpu", weights_only=True)
+        student = MemoryStudent() if any(name.startswith("memory.") for name in weights) else Student()
+        student.load_state_dict(weights)
         return student.eval()
+
+
+class MemoryStudent(Student):
+    """A student that carries a memory of 256 numbers from each step to the next (a GRU layer).
+
+    It also picks its turn from a list, hard right to hard left, by scoring each choice. Predicting one
+    number made it average "left" and "right" into "don't turn", and it hovered in front of obstacles.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("turn_choices", torch.linspace(-1, 1, 11))
+        self.senses = nn.Sequential(nn.Linear(256 + 6 + 3, 256), nn.ReLU())
+        self.memory = nn.GRU(256, 256, batch_first=True)
+        self.brain = nn.Sequential(nn.Linear(256, 256), nn.ReLU(),
+                                   nn.Linear(256, 4 + len(self.turn_choices)))
+        self.reset()
+
+    def reset(self):
+        self.remembered = None
+
+    def forward(self, depth, state, goal, remembered=None):
+        """Inputs are flights x steps x ... Returns forward, left, up, speed and a score per turn choice."""
+        flights, steps = depth.shape[:2]
+        seen = self.eyes(depth.flatten(0, 1)[:, None]).unflatten(0, (flights, steps))
+        now = self.senses(torch.cat([seen, state / self.state_scale, goal / self.goal_scale], dim=-1))
+        with_past, remembered = self.memory(now, remembered)
+        return self.brain(with_past), remembered
+
+    def to_action(self, output):
+        turn = self.turn_choices[output[..., 4:].argmax(-1)]
+        return torch.cat([output[..., :4], turn[..., None]], dim=-1)
+
+    @torch.no_grad()
+    def act(self, obs):
+        one_step = [value[None] for value in self._batch_of_one(obs)]
+        output, self.remembered = self(*one_step, self.remembered)
+        return self.to_action(output)[0, 0].clamp(-1, 1).cpu().numpy()

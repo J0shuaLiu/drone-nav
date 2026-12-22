@@ -15,20 +15,28 @@ from pathlib import Path
 import numpy as np
 
 from envs.obstacle_room import ObstacleRoomEnv
-from experts.astar import AStarExpert
+from experts.astar import AStarExpert, NoRoute
 
 TEST_ROOMS = range(200)                           # never train on these, they grade the student
 FIRST_TRAINING_ROOM = 1000
 
 
 def record_room(env, expert, room, folder, student=None):
-    """Fly one room and save it. Returns success, collision or timeout."""
+    """Fly one room and save it. Returns success, collision, timeout, or no route if a student gets
+    somewhere the expert can't find a way out of. That flight is saved up to there.
+    """
     steps = {"depth": [], "state": [], "goal": [], "action": []}
     obs, _ = env.reset(seed=room)
     expert.reset()
+    if student:
+        student.reset()
     done = False
     while not done:
-        action = expert.act(env._drone_pose()[0], env.goal)
+        try:
+            action = expert.act(env._drone_pose()[0], env.goal)
+        except NoRoute:
+            info = {"result": "no route"}
+            break
         for key in obs:
             steps[key].append(obs[key])           # saved before moving: this view led to this action
         steps["action"].append(action)

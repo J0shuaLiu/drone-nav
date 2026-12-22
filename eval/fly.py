@@ -30,21 +30,22 @@ def beeline(obs):
 
 def _fly_batch(rooms, pilot, weights):
     env = ObstacleRoomEnv()
+    reset = lambda: None
     if pilot == "expert":
         expert = AStarExpert(env)
-        act = lambda obs: expert.act(env._drone_pose()[0], env.goal)
+        reset, act = expert.reset, lambda obs: expert.act(env._drone_pose()[0], env.goal)
     elif pilot == "beeline":
         act = beeline
     else:
         import torch
         from policies.student import Student
         torch.set_num_threads(1)                            # the simulators already fill the cores
-        act = Student.load(weights).act
+        student = Student.load(weights)
+        reset, act = student.reset, student.act
     results = {}
     for room in rooms:
         obs, _ = env.reset(seed=room)
-        if pilot == "expert":
-            expert.reset()
+        reset()
         done = False
         while not done:
             obs, _, terminated, truncated, info = env.step(act(obs))
@@ -69,9 +70,10 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("pilot", choices=["student", "beeline", "expert"])
     ap.add_argument("--rooms", choices=["practice", "test"], default="practice")
-    ap.add_argument("--weights", default="runs/clone/student.pt")
+    ap.add_argument("--weights", default="runs/memory/student.pt")
+    ap.add_argument("--workers", type=int, default=4, help="simulators to run at once")
     a = ap.parse_args()
-    results = fly_rooms(a.pilot, PRACTICE_ROOMS if a.rooms == "practice" else TEST_ROOMS, a.weights)
+    results = fly_rooms(a.pilot, PRACTICE_ROOMS if a.rooms == "practice" else TEST_ROOMS, a.weights, a.workers)
     counts = Counter(result for result, _ in results.values())
     steps = [t for result, t in results.values() if result == "success"]
     print(f"{a.pilot} on {a.rooms} rooms: {counts['success']}/{len(results)} reached the goal, "

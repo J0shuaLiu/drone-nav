@@ -6,16 +6,14 @@ import argparse
 from collections import Counter
 from pathlib import Path
 
-import torch
-
-from training.clone import train
+from training.flights import best_device, train
 from training.recorder import load_flights, record
 
 
-def dagger(student, expert_data, data, runs, rounds=3, rooms=200, first_room=2000, workers=8,
-           epochs=20, device="mps", seed=0):
+def dagger(student, start_data, data, runs, rounds=3, rooms=200, first_room=2000, workers=8,
+           epochs=30, device="cuda", seed=0):
     """Each round flies rooms it hasn't used before. Saves round_1.pt, round_2.pt and so on in `runs`."""
-    folders = [Path(expert_data)]
+    folders = [Path(folder) for folder in start_data]
     Path(runs).mkdir(parents=True, exist_ok=True)
     for n in range(1, rounds + 1):
         first = first_room + (n - 1) * rooms
@@ -32,13 +30,15 @@ def dagger(student, expert_data, data, runs, rounds=3, rooms=200, first_room=200
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--student", default="runs/clone/student.pt", help="who flies the first round")
-    ap.add_argument("--expert-data", default="data/expert")
+    ap.add_argument("--student", default="runs/memory/student.pt", help="who flies the first round")
+    ap.add_argument("--start-data", nargs="+", default=["data/expert"], help="flights to begin with")
     ap.add_argument("--data", default="data/dagger")
     ap.add_argument("--runs", default="runs/dagger")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--rooms", type=int, default=200, help="new rooms per round")
+    ap.add_argument("--first-room", type=int, default=2000)
+    ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    device = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
-    dagger(a.student, a.expert_data, a.data, a.runs, a.rounds, a.rooms, device=device, seed=a.seed)
+    dagger(a.student, a.start_data, a.data, a.runs, a.rounds, a.rooms, a.first_room, a.workers,
+           device=best_device(), seed=a.seed)

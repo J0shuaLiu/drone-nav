@@ -11,7 +11,8 @@ class ObstacleRoomEnv(gym.Env):
     metadata = {"render_modes": ["human"]}
 
     def __init__(self, room_size=(10.0, 6.0), n_obstacles=(6, 14), img_res=64,
-                 fov_deg=90.0, max_depth=8.0, max_steps=600, gui=False, seed=None):
+                 fov_deg=90.0, max_depth=8.0, max_steps=600, max_speed=1.5,
+                 gui=False, seed=None):
         self.room_w, self.room_h = room_size
         self.n_obstacles = n_obstacles
         self.img_res, self.fov, self.max_depth = img_res, fov_deg, max_depth
@@ -23,6 +24,8 @@ class ObstacleRoomEnv(gym.Env):
                                      initial_xyzs=np.array([[0, 0, 1.0]]),
                                      physics=Physics.PYB, gui=gui,
                                      pyb_freq=240, ctrl_freq=24)
+        self.max_speed = max_speed
+        self.aviary.SPEED_LIMIT = max_speed
         self.client = self.aviary.CLIENT
         self.obstacle_ids = []
         self.goal = np.zeros(3)

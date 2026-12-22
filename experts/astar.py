@@ -4,6 +4,9 @@
 2. Search   A* finds the shortest chain of free squares from start to goal
 3. Smooth   cut out the zigzags wherever a straight line is safe
 4. Follow   every step, aim at a point slightly ahead on the route and turn to face it
+
+If the drone ends up away from the route, it plans a new one from there. That only happens when someone
+else is flying, such as the student during DAgger. The expert itself stays within a few centimeters.
 """
 import heapq
 
@@ -48,25 +51,33 @@ def astar(free, start, goal):
 class AStarExpert:
     """Privileged planner: reads true obstacle geometry from the sim. Call reset() after each env.reset()."""
 
-    def __init__(self, env, clearance=0.25, cell=0.05, lookahead=0.3, k_alt=1.5, k_turn=4.0):
+    def __init__(self, env, clearance=0.25, cell=0.05, lookahead=0.3, k_alt=1.5, k_turn=4.0,
+                 replan_beyond=0.1):
         self.env = env
         self.clearance = clearance                        # meters kept between drone center and obstacles
         self.cell = cell
         self.lookahead = lookahead                        # how far ahead on the route to aim, in meters
         self.k_alt = k_alt
         self.k_turn = k_turn
+        self.replan_beyond = replan_beyond                # meters off the route before planning a new one
         self.path = None
 
     def reset(self):
         self._read_obstacles()
-        self.path = self._plan(self.env.start[:2], self.env.goal[:2])
+        self._plan_from(self.env.start[:2])
+
+    def _plan_from(self, spot):
+        self.path = self._plan(np.array(spot), self.env.goal[:2])
         self.progress = 0                                 # index of the route point nearest the drone
 
     def act(self, pos, goal):
         pos = np.asarray(pos)
         # Only search a little way ahead, so the drone can't skip to a later part of the route.
         window = self.path[self.progress:self.progress + 50]
-        self.progress += int(np.argmin(np.linalg.norm(window - pos[:2], axis=1)))
+        off_route = np.linalg.norm(window - pos[:2], axis=1)
+        self.progress += int(np.argmin(off_route))
+        if off_route.min() > self.replan_beyond:
+            self._plan_from(pos[:2])
         ahead = self.progress + round(self.lookahead / self.spacing)
         to_target = self.path[min(ahead, len(self.path) - 1)] - pos[:2]
         direction = to_target / (np.linalg.norm(to_target) + 1e-6)
@@ -121,10 +132,16 @@ class AStarExpert:
         def to_square(xy):
             return tuple(int(k) for k in np.round((xy - corner) / self.cell))
 
-        squares = astar(free, to_square(start), to_square(goal))
+        first = to_square(start)
+        too_close = not free[first]
+        if too_close:                                     # get clear of the obstacle first
+            gaps = np.where(free, np.linalg.norm(centers - start, axis=-1), np.inf)
+            first = tuple(int(k) for k in np.unravel_index(np.argmin(gaps), gaps.shape))
+        squares = astar(free, first, to_square(goal))
         if squares is None:
             return None
-        corners = np.array([start, *(centers[s] for s in squares[1:-1]), goal])
+        middle = squares[:-1] if too_close else squares[1:-1]
+        corners = np.array([start, *(centers[s] for s in middle), goal])
         return self._fill_in(self._smooth(corners, clearance))
 
     def _smooth(self, points, clearance):

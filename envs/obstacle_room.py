@@ -129,7 +129,8 @@ class ObstacleRoomEnv(gym.Env):
         _, _, _, depth_buf, _ = p.getCameraImage(self.img_res, self.img_res, view, proj,
                                                  renderer=p.ER_TINY_RENDERER, physicsClientId=self.client)
         near, far = 0.05, self.max_depth
-        depth = far * near / (far - (far - near) * np.asarray(depth_buf))
+        depth_buf = np.reshape(depth_buf, (self.img_res, self.img_res))    # some PyBullet builds return a flat list
+        depth = far * near / (far - (far - near) * depth_buf)
         return np.clip(depth / self.max_depth, 0, 1).astype(np.float32)
 
     def room_to_drone(self, vec):

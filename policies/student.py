@@ -10,6 +10,21 @@ import torch
 from torch import nn
 
 
+def remember(memory, now, remembered, starts):
+    """Run a GRU along each row, wiping its memory wherever `starts` is True."""
+    if starts is None:
+        return memory(now, remembered)
+    if remembered is None:
+        remembered = now.new_zeros(1, len(now), memory.hidden_size)
+    cuts = sorted({0, now.shape[1], *starts.any(0).nonzero().flatten().tolist()})
+    pieces = []
+    for a, b in zip(cuts, cuts[1:]):
+        remembered = remembered * ~starts[None, :, a, None]
+        piece, remembered = memory(now[:, a:b], remembered)
+        pieces.append(piece)
+    return torch.cat(pieces, dim=1), remembered
+
+
 class Student(nn.Module):
     def __init__(self):
         super().__init__()
@@ -75,12 +90,15 @@ class MemoryStudent(Student):
     def reset(self):
         self.remembered = None
 
-    def forward(self, depth, state, goal, remembered=None):
-        """Inputs are flights x steps x ... Returns forward, left, up, speed and a score per turn choice."""
+    def forward(self, depth, state, goal, remembered=None, starts=None):
+        """Inputs are flights x steps x ... Returns forward, left, up, speed and a score per turn choice.
+
+        `starts` marks steps (flights x steps) where a new flight begins, so the memory is wiped there.
+        """
         flights, steps = depth.shape[:2]
         seen = self.eyes(depth.flatten(0, 1)[:, None]).unflatten(0, (flights, steps))
         now = self.senses(torch.cat([seen, state / self.state_scale, goal / self.goal_scale], dim=-1))
-        with_past, remembered = self.memory(now, remembered)
+        with_past, remembered = remember(self.memory, now, remembered, starts)
         return self.brain(with_past), remembered
 
     def to_action(self, output):

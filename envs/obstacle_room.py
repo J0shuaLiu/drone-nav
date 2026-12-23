@@ -1,5 +1,8 @@
+import math
+
 import numpy as np
 import pybullet as p
+import pybullet_data
 import gymnasium as gym
 from gymnasium import spaces
 from gym_pybullet_drones.envs.VelocityAviary import VelocityAviary
@@ -20,18 +23,64 @@ class TurningDrone(VelocityAviary):
         super()._housekeeping()
         self.target_yaw = self.INIT_RPYS[0, 2]
 
-    def _preprocessAction(self, command):
-        velocity, turn_rate = command[0, :3], command[0, 3]
-        self.target_yaw += turn_rate * self.CTRL_TIMESTEP
-        s = self._getDroneStateVector(0)
-        rpm, _, _ = self.ctrl[0].computeControl(control_timestep=self.CTRL_TIMESTEP,
-                                                cur_pos=s[0:3], cur_quat=s[3:7],
-                                                cur_vel=s[10:13], cur_ang_vel=s[13:16],
-                                                target_pos=s[0:3],        # only velocity matters
-                                                target_rpy=np.array([0, 0, self.target_yaw]),
-                                                target_vel=velocity,
-                                                target_rpy_rates=np.array([0, 0, turn_rate]))
-        return rpm.reshape(1, 4)
+    def fly(self, command, corrections):
+        """Hold a command for this many physics steps, correcting the motors before each one.
+
+        This is the library's CF2 controller (DSLPIDControl) with the position part left out, because only
+        velocity matters here. Written with plain numbers it runs several times faster and flies the same.
+        """
+        (vx, vy, vz, turn_rate), = command.tolist()
+        drone, client, ctrl, dt = self.DRONE_IDS[0], self.CLIENT, self.ctrl[0], self.CTRL_TIMESTEP
+        d_x, d_y, d_z = ctrl.D_COEFF_FOR.tolist()
+        p_torque, i_torque, d_torque = (c.tolist() for c in (ctrl.P_COEFF_TOR, ctrl.I_COEFF_TOR, ctrl.D_COEFF_TOR))
+        mixer = ctrl.MIXER_MATRIX.tolist()
+        last_rpy, drift = list(ctrl.last_rpy), list(ctrl.integral_rpy_e)
+        for _ in range(corrections):
+            self.target_yaw += turn_rate * dt
+            _, quat = p.getBasePositionAndOrientation(drone, physicsClientId=client)
+            (now_x, now_y, now_z), _ = p.getBaseVelocity(drone, physicsClientId=client)
+            r = p.getMatrixFromQuaternion(quat)           # row by row: r[2], r[5], r[8] is the drone's up
+            rpy = p.getEulerFromQuaternion(quat)
+
+            # The push needed to fix the velocity error and hold the drone up.
+            fx, fy, fz = d_x * (vx - now_x), d_y * (vy - now_y), d_z * (vz - now_z) + ctrl.GRAVITY
+            lift = max(0.0, fx * r[2] + fy * r[5] + fz * r[8])
+            thrust = (math.sqrt(lift / (4 * ctrl.KF)) - ctrl.PWM2RPM_CONST) / ctrl.PWM2RPM_SCALE
+
+            # The attitude that points "up" along that push while facing target_yaw: axes x, y, z.
+            size = math.sqrt(fx * fx + fy * fy + fz * fz)
+            zx, zy, zz = fx / size, fy / size, fz / size
+            c, s = math.cos(self.target_yaw), math.sin(self.target_yaw)
+            yx, yy, yz = -zz * s, zz * c, zx * s - zy * c
+            size = math.sqrt(yx * yx + yy * yy + yz * yz)
+            yx, yy, yz = yx / size, yy / size, yz / size
+            xx, xy, xz = yy * zz - yz * zy, yz * zx - yx * zz, yx * zy - yy * zx
+
+            # How far the drone is tilted and turned away from that attitude.
+            error = ((zx * r[1] + zy * r[4] + zz * r[7]) - (yx * r[2] + yy * r[5] + yz * r[8]),
+                     (xx * r[2] + xy * r[5] + xz * r[8]) - (zx * r[0] + zy * r[3] + zz * r[6]),
+                     (yx * r[0] + yy * r[3] + yz * r[6]) - (xx * r[1] + xy * r[4] + xz * r[7]))
+            torque = []
+            for k, target_rate, limit in ((0, 0.0, 1.0), (1, 0.0, 1.0), (2, turn_rate, 1500.0)):
+                rate_error = target_rate - (rpy[k] - last_rpy[k]) / dt
+                drift[k] = min(max(drift[k] - error[k] * dt, -limit), limit)
+                push = -p_torque[k] * error[k] + d_torque[k] * rate_error + i_torque[k] * drift[k]
+                torque.append(min(max(push, -3200.0), 3200.0))
+            last_rpy = rpy
+
+            rpm = [ctrl.PWM2RPM_SCALE * min(max(thrust + a * torque[0] + b * torque[1] + c * torque[2],
+                                                ctrl.MIN_PWM), ctrl.MAX_PWM) + ctrl.PWM2RPM_CONST
+                   for a, b, c in mixer]
+            for motor in range(4):
+                p.applyExternalForce(drone, motor, [0, 0, rpm[motor] ** 2 * self.KF], [0, 0, 0],
+                                     p.LINK_FRAME, physicsClientId=client)
+            spin = (-rpm[0] ** 2 + rpm[1] ** 2 - rpm[2] ** 2 + rpm[3] ** 2) * self.KM
+            p.applyExternalTorque(drone, 4, [0, 0, spin], p.LINK_FRAME, physicsClientId=client)
+            p.stepSimulation(physicsClientId=client)
+        ctrl.last_rpy, ctrl.integral_rpy_e = np.array(last_rpy), np.array(drift)
+        self.last_clipped_action = np.array([rpm])
+        self.step_counter += corrections
+        self._updateAndStoreKinematicInformation()
 
 
 class ObstacleRoomEnv(gym.Env):
@@ -48,7 +97,7 @@ class ObstacleRoomEnv(gym.Env):
 
     def __init__(self, room_size=(10.0, 6.0), n_obstacles=(6, 14), img_res=64,
                  fov_deg=90.0, max_depth=8.0, max_steps=1500, max_speed=0.5,
-                 max_turn_rate=np.pi / 2, min_flight=4.0,
+                 max_turn_rate=np.pi / 2, min_flight=4.0, time_cost=0.0,
                  gui=False, seed=None):
         self.room_w, self.room_h = room_size
         self.n_obstacles = n_obstacles
@@ -57,6 +106,7 @@ class ObstacleRoomEnv(gym.Env):
         self.max_speed = max_speed
         self.max_turn_rate = max_turn_rate        # radians per second
         self.min_flight = min_flight              # meters between start and goal, at least
+        self.time_cost = time_cost                # points lost per step, so hovering isn't free
         self.gui = gui
         self.rng = np.random.default_rng(seed)
 
@@ -65,7 +115,11 @@ class ObstacleRoomEnv(gym.Env):
                                    physics=Physics.PYB, gui=gui,
                                    pyb_freq=SIM_FREQ, ctrl_freq=SIM_FREQ)
         self.client = self.aviary.CLIENT
+        # The camera draws from a copy of the room with no drone in it. The drone never sees itself, and
+        # its detailed 3D model took longer to draw than everything else together.
+        self.camera_client = p.connect(p.DIRECT)
         self.obstacle_ids = []
+        self.boxes, self.circles = [], []         # the same obstacles seen from above, for truth()
         self.goal = np.zeros(3)
         self.start = np.zeros(3)
         self.t = 0
@@ -85,6 +139,9 @@ class ObstacleRoomEnv(gym.Env):
         return np.array([self.rng.uniform(-hw, hw), self.rng.uniform(-hh, hh), 1.0])
 
     def _spawn_room(self):
+        p.resetSimulation(physicsClientId=self.camera_client)
+        p.setAdditionalSearchPath(pybullet_data.getDataPath(), physicsClientId=self.camera_client)
+        p.loadURDF("plane.urdf", physicsClientId=self.camera_client)
         hw, hh = self.room_w / 2, self.room_h / 2
         for pos, half in [((0,  hh, 1.5), (hw, 0.05, 1.5)), ((0, -hh, 1.5), (hw, 0.05, 1.5)),
                           (( hw, 0, 1.5), (0.05, hh, 1.5)), ((-hw, 0, 1.5), (0.05, hh, 1.5))]:
@@ -105,14 +162,20 @@ class ObstacleRoomEnv(gym.Env):
             placed += 1
 
     def _box(self, pos, half, rgba=(0.6, 0.3, 0.2, 1)):
-        col = p.createCollisionShape(p.GEOM_BOX, halfExtents=half, physicsClientId=self.client)
-        vis = p.createVisualShape(p.GEOM_BOX, halfExtents=half, rgbaColor=rgba, physicsClientId=self.client)
-        return p.createMultiBody(0, col, vis, pos, physicsClientId=self.client)
+        self.boxes.append((*pos[:2], *half[:2]))
+        return self._solid(pos, p.GEOM_BOX, {"halfExtents": half}, {"halfExtents": half}, rgba)
 
     def _cylinder(self, pos, r, h, rgba=(0.3, 0.4, 0.7, 1)):
-        col = p.createCollisionShape(p.GEOM_CYLINDER, radius=r, height=h, physicsClientId=self.client)
-        vis = p.createVisualShape(p.GEOM_CYLINDER, radius=r, length=h, rgbaColor=rgba, physicsClientId=self.client)
-        return p.createMultiBody(0, col, vis, pos, physicsClientId=self.client)
+        self.circles.append((*pos[:2], r))
+        return self._solid(pos, p.GEOM_CYLINDER, {"radius": r, "height": h}, {"radius": r, "length": h}, rgba)
+
+    def _solid(self, pos, kind, collision, visual, rgba):
+        """Add an obstacle to the real room, and its looks to the camera's copy. Returns the real one's id."""
+        looks = p.createVisualShape(kind, **visual, rgbaColor=rgba, physicsClientId=self.camera_client)
+        p.createMultiBody(0, -1, looks, pos, physicsClientId=self.camera_client)
+        body = p.createCollisionShape(kind, **collision, physicsClientId=self.client)
+        looks = p.createVisualShape(kind, **visual, rgbaColor=rgba, physicsClientId=self.client)
+        return p.createMultiBody(0, body, looks, pos, physicsClientId=self.client)
 
     # ---------- sensing ----------
     def _drone_pose(self):
@@ -127,7 +190,7 @@ class ObstacleRoomEnv(gym.Env):
         view = p.computeViewMatrix(eye, eye + forward, up)
         proj = p.computeProjectionMatrixFOV(self.fov, 1.0, 0.05, self.max_depth)
         _, _, _, depth_buf, _ = p.getCameraImage(self.img_res, self.img_res, view, proj,
-                                                 renderer=p.ER_TINY_RENDERER, physicsClientId=self.client)
+                                                 renderer=p.ER_TINY_RENDERER, physicsClientId=self.camera_client)
         near, far = 0.05, self.max_depth
         depth_buf = np.reshape(depth_buf, (self.img_res, self.img_res))    # some PyBullet builds return a flat list
         depth = far * near / (far - (far - near) * depth_buf)
@@ -152,6 +215,33 @@ class ObstacleRoomEnv(gym.Env):
                 "state": np.array([*self.room_to_drone(vel), rpy[0], rpy[1], turn_rate], np.float32),
                 "goal": self.room_to_drone(self.goal - pos).astype(np.float32)}
 
+    def truth(self, rays=32):
+        """What the critic may see in training and the student never does: distances all the way around.
+
+        The first 32 numbers are distances to the nearest surface, starting straight ahead and going left,
+        as a share of max_depth. Then the usual state and goal, the height, and how much time is used up.
+        """
+        pos, _, rpy, vel = self._drone_pose()
+        angles = rpy[2] + np.arange(rays) * 2 * np.pi / rays
+        ray = np.stack([np.cos(angles), np.sin(angles)])[:, :, None]                # xy x rays x 1
+        ray = np.where(np.abs(ray) < 1e-9, 1e-9, ray)
+        boxes = np.array(self.boxes).T
+        away = (boxes[:2] - pos[:2, None])[:, None]                                 # xy x 1 x boxes
+        near, far = (away - np.sign(ray) * boxes[2:, None]) / ray, (away + np.sign(ray) * boxes[2:, None]) / ray
+        enter, leave = near.max(0), far.min(0)
+        nearest = np.where((leave >= enter) & (enter > 0), enter, np.inf).min(1)
+        if self.circles:
+            circles = np.array(self.circles).T
+            away = (circles[:2] - pos[:2, None])[:, None]
+            along = (away * ray).sum(0)
+            inside = circles[2] ** 2 - ((away ** 2).sum(0) - along ** 2)            # over 0 if the ray hits
+            hit = along - np.sqrt(np.maximum(inside, 0))
+            nearest = np.minimum(nearest, np.where((inside > 0) & (hit > 0), hit, np.inf).min(1))
+        turn_rate = self.aviary._getDroneStateVector(0)[15]
+        return np.array([*np.minimum(nearest / self.max_depth, 1), *self.room_to_drone(vel), rpy[0], rpy[1],
+                         turn_rate, *self.room_to_drone(self.goal - pos) / 5, pos[2],
+                         self.t / self.max_steps], np.float32)
+
     def _collided(self):
         pts = p.getContactPoints(bodyA=self.aviary.DRONE_IDS[0], physicsClientId=self.client)
         return len(pts) > 0
@@ -167,7 +257,7 @@ class ObstacleRoomEnv(gym.Env):
         self.aviary.INIT_XYZS = self.start.reshape(1, 3)
         self.aviary.INIT_RPYS = np.array([[0, 0, heading]])
         self.aviary.reset()                       # wipes all bodies, incl. old obstacles
-        self.obstacle_ids = []
+        self.obstacle_ids, self.boxes, self.circles = [], [], []
         self._spawn_room()
         self.t = 0
         self.prev_dist = np.linalg.norm(self.goal - self.start)
@@ -181,12 +271,11 @@ class ObstacleRoomEnv(gym.Env):
             direction = direction / length        # only the direction counts, speed is separate
         velocity = self.drone_to_room(direction) * speed * self.max_speed
         command = np.array([[*velocity, action[4] * self.max_turn_rate]])
-        for _ in range(SIM_FREQ // DECISION_FREQ):  # hold the command, keep correcting the motors
-            self.aviary.step(command)
+        self.aviary.fly(command, SIM_FREQ // DECISION_FREQ)
         self.t += 1
         pos, _, _, _ = self._drone_pose()
         dist = np.linalg.norm(self.goal - pos)
-        reward = 2.0 * (self.prev_dist - dist) - 0.01 * speed
+        reward = 2.0 * (self.prev_dist - dist) - 0.01 * speed - self.time_cost
         self.prev_dist = dist
         terminated, info = False, {}
         if self._collided():
@@ -199,3 +288,4 @@ class ObstacleRoomEnv(gym.Env):
 
     def close(self):
         self.aviary.close()
+        p.disconnect(self.camera_client)

@@ -5,4 +5,3 @@ dependencies:
   - python=3.12
   - pybullet
   - libopenblas=*=pthreads*  # the default openmp build crashes when pip torch is imported
-prefix: /opt/homebrew/Caskroom/miniforge/base/envs/drone

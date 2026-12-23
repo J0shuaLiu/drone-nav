@@ -1,0 +1,11 @@
+# What the code uses. The drone library is installed separately, see the README.
+torch==2.16.0
+numpy==2.5.5
+pybullet==3.2.7; sys_platform != "darwin"  # on a Mac it comes from conda, see environment-mac.yml
+gymnasium==1.4.0
+scipy==1.18.1
+transforms3d==0.4.2
+stable-baselines3==2.9.2
+matplotlib==3.11.2
+pillow==13.0.0
+pytest==9.2.0

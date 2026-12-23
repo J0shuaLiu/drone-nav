@@ -70,7 +70,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("pilot", choices=["student", "beeline", "expert"])
     ap.add_argument("--rooms", choices=["practice", "test"], default="practice")
-    ap.add_argument("--weights", default="runs/memory/student.pt")
+    ap.add_argument("--weights", default="models/student.pt")
     ap.add_argument("--workers", type=int, default=4, help="simulators to run at once")
     a = ap.parse_args()
     results = fly_rooms(a.pilot, PRACTICE_ROOMS if a.rooms == "practice" else TEST_ROOMS, a.weights, a.workers)
